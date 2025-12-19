@@ -164,6 +164,18 @@ local function CreateLobbyFrame()
     f.startBtn:SetPoint("BOTTOMRIGHT", -18, 18)
     f.startBtn:SetText("Lancer")
 
+    f.historyBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    f.historyBtn:SetSize(120, 28)
+    f.historyBtn:SetPoint("BOTTOM", 0, 18)
+    f.historyBtn:SetText("Historique")
+    f.historyBtn:SetScript("OnClick", function()
+        if UI and UI.ToggleHistory then
+            UI:ToggleHistory()
+        else
+            print("|cffffd200WowTrivia|r UI_History non chargé.")
+        end
+    end)
+
     -- =========================
     -- Events / Scripts
     -- =========================

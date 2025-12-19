@@ -1,11 +1,22 @@
 local WT = WowTrivia
 WT.commPrefix = "WOWTRIVIA"
-WT.debugNet = true
+WT.debugNet = false
+WT.logLevel = WT.logLevel or 1
+
+local function Log(level, msg)
+    if (WT.logLevel or 1) >= level then
+        print("|cffffd200[WowTrivia]|r " .. tostring(msg))
+    end
+end
 
 local function D(msg)
-    if WT.debugNet then
-        print("|cff00c8ff[WT-NET]|r " .. tostring(msg))
-    end
+    Log(3, "[NET] " .. tostring(msg))
+end
+local function I(msg)
+    Log(2, tostring(msg))
+end
+local function E(msg)
+    Log(1, "|cffff4444" .. tostring(msg) .. "|r")
 end
 
 function WT:HydrateQuestionInPayload(payload)
