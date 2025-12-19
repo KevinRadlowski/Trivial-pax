@@ -66,10 +66,42 @@ local function CreateEndFrame()
     f.btnLobby:SetPoint("BOTTOMLEFT", 18, 18)
     f.btnLobby:SetText("Retour lobby")
     f.btnLobby:SetScript("OnClick", function()
+        -- ferme l'end screen
         UI:HideEnd()
         UI:HideQuestion()
-        WT._forceLobbyHidden = nil -- autorise l'affichage manuel
+
+        -- IMPORTANT: réautorise l'UI
+        WT._forceLobbyHidden = nil
+
+        -- IMPORTANT: reset countdown (sinon boutons grisés)
+        WT.countdown = WT.countdown or {
+            active = false,
+            left = 0
+        }
+        WT.countdown.active = false
+        WT.countdown.left = 0
+
+        -- IMPORTANT: si je suis host, je force un retour en lobby cohérent
+        if WT.isHost then
+            WT.state = "LOBBY"
+
+            -- optionnel mais recommandé: reset ready pour une nouvelle partie
+            WT.ready = true
+            WT.readyMap = WT.readyMap or {}
+            for _, p in ipairs(WT.game.players or {}) do
+                WT.readyMap[p] = false
+            end
+            if WT.hostFull then
+                WT.readyMap[WT.hostFull] = true
+            end
+
+            -- broadcast pour resynchroniser tous les clients au lobby proprement
+            WT:BroadcastLobbyState("ALERT")
+        end
+
+        -- affiche le lobby + refresh UI
         UI:ShowLobby()
+        UI:UpdateLobbyState(WT.game.players, WT.readyMap, WT.sessionId, WT.isHost, WT.countdown)
     end)
 
     f.btnReplay = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
@@ -187,7 +219,7 @@ function UI:ShowEnd(scores, players, sessionId, isHost)
         if not row then
             return "-"
         end
-        return string.format("%s (%d)", row.name, row.score)
+        return string.format("%s (%d)", WT:ShortName(row.name), row.score)
     end
 
     self.ef.podium:SetText(string.format("|cffffd2001)|r %s\n|cffc0c0c02)|r %s\n|cffcd7f323)|r %s", fmt(1), fmt(2),
@@ -195,7 +227,7 @@ function UI:ShowEnd(scores, players, sessionId, isHost)
 
     local lines = {}
     for i, row in ipairs(list) do
-        lines[#lines + 1] = string.format("%d) %s  -  %d", i, row.name, row.score)
+        lines[#lines + 1] = string.format("%d) %s  -  %d", i, WT:ShortName(row.name), row.score)
     end
     if #lines == 0 then
         lines[1] = "(Aucun score)"

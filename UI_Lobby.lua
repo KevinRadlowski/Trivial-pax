@@ -288,9 +288,9 @@ end
 function UI:ToggleReady()
     WT.ready = not WT.ready
 
-    local me = WT:NormName(GetUnitName("player", true) or UnitName("player"))
+    local meFull = GetUnitName("player", true) or UnitName("player")
     WT.readyMap = WT.readyMap or {}
-    WT.readyMap[me] = WT.ready
+    WT.readyMap[meFull] = WT.ready
 
     WT:SendReady(WT.ready)
     self:UpdateLobbyState(WT.game.players, WT.readyMap, WT.sessionId, WT.isHost, WT.countdown)
@@ -387,8 +387,9 @@ function UI:UpdateLobbyState(players, readyMap, sessionId, isHost, countdown)
     players = players or {}
     readyMap = readyMap or {}
 
-    for _, p in ipairs(players) do
-        lines[#lines + 1] = string.format("%s  %s", ReadyLabel(readyMap[p]), tostring(p))
+    for _, pFull in ipairs(players) do
+        local pShort = WT:ShortName(pFull)
+        lines[#lines + 1] = string.format("%s  %s", ReadyLabel(readyMap[pFull]), tostring(pShort))
     end
 
     if #lines == 0 then
@@ -434,7 +435,9 @@ function UI:UpdateLobbyState(players, readyMap, sessionId, isHost, countdown)
         self.lf.readyBtn:Enable()
     end
 
-    if not WT.lobbyHidden then
+    -- Affiche le lobby seulement si on n'est pas déjà dans l'écran lobby
+    if not (self.lf and self.lf:IsShown()) then
         self:ShowLobby()
     end
+
 end

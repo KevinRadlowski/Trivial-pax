@@ -9,7 +9,6 @@ local function WT_Q_ERR(err)
 end
 
 local ok = xpcall(function()
-    -- IMPORTANT: on utilise LA référence globale
     local WT = WowTrivia
     if not WT then
         print("|cffff0000[WT]|r ERREUR: WowTrivia est nil. Core.lua n'est pas initialisé ou l'ordre .toc est mauvais.")
@@ -18,6 +17,91 @@ local ok = xpcall(function()
 
     WT.Questions = WT.Questions or {}
     local Questions = WT.Questions
+
+    -- =========================
+    -- Utilitaires d'abord
+    -- =========================
+    local function SafeWipe(t)
+        if not t then return end
+        if wipe then
+            wipe(t)
+        else
+            for k in pairs(t) do
+                t[k] = nil
+            end
+        end
+    end
+
+    -- RNG local
+    local Random = math.random
+    local seeded = false
+
+    local function EnsureSeeded()
+        if seeded then return end
+        seeded = true
+
+        local server = (GetServerTime and GetServerTime()) or time()
+        local frac = 0
+        if GetTime then
+            frac = math.floor((GetTime() * 1000000) % 1000000)
+        end
+        local seed = server + frac
+
+        if type(math.randomseed) == "function" then
+            math.randomseed(seed)
+            math.random(); math.random(); math.random()
+            Random = math.random
+            return
+        end
+
+        -- fallback PRNG local
+        local a, c, m = 1103515245, 12345, 2^31
+        seed = seed % m
+        Random = function(min, max)
+            seed = (a * seed + c) % m
+            local r = seed / m
+            if min == nil then return r end
+            if max == nil then max = min; min = 1 end
+            return math.floor(r * (max - min + 1)) + min
+        end
+    end
+
+    local function CloneQuestion(q)
+        if not q then return nil end
+        local copy = {}
+        for k, v in pairs(q) do
+            copy[k] = v
+        end
+        if q.answers then
+            copy.answers = {}
+            for i = 1, #q.answers do
+                copy.answers[i] = q.answers[i]
+            end
+        end
+        return copy
+    end
+
+    local function ShuffleAnswers(q)
+        if not q or not q.answers or not q.correct then
+            return
+        end
+
+        local correctIndex = tonumber(q.correct) or 1
+        local answers = q.answers
+
+        for i = #answers, 2, -1 do
+            local j = Random(1, i)
+            answers[i], answers[j] = answers[j], answers[i]
+
+            if i == correctIndex then
+                correctIndex = j
+            elseif j == correctIndex then
+                correctIndex = i
+            end
+        end
+
+        q.correct = correctIndex
+    end
 
     local Q = {{
         id = "lore_0001",
@@ -2186,32 +2270,7 @@ local ok = xpcall(function()
         correct = 1,
         explanation = "La Lame d’Ébène regroupe des DK libérés du Fléau."
     }};
-
-    -- =========================
-    -- FUSION : on ajoute Q2 dans Q
-    -- =========================
-    for i = 1, #Q2 do
-        table.insert(Q, Q2[i])
-    end
-
-    -- Optionnel mais pratique : exposer la liste
-    WT.Questions.List = Q
-    Questions.List = Q
-
-    -- =========================
-    -- Marquage des questions déjà posées
-    -- =========================
-    local used = {}
-
-    local function UsedCount(t)
-        local c = 0
-        for _ in pairs(t) do
-            c = c + 1
-        end
-        return c
-    end
-
-    -- =========================
+   -- =========================
     -- Sécurité / utilitaires
     -- =========================
 
@@ -2234,6 +2293,61 @@ local ok = xpcall(function()
         end
         return n
     end
+
+    -- =========================
+    -- FUSION : on ajoute Q2 dans Q
+    -- =========================
+    for i = 1, #Q2 do
+        table.insert(Q, Q2[i])
+    end
+
+    -- Optionnel mais pratique : exposer la liste
+    WT.Questions.List = Q
+    Questions.List = Q
+
+        -- =========================
+    -- Shuffle Bag (anti-répétition robuste)
+    -- =========================
+    Questions._bag = Questions._bag or {}
+    Questions._bagPos = Questions._bagPos or 1
+
+    local function BuildBag()
+        SafeWipe(Questions._bag)
+        for i = 1, #Q do
+            Questions._bag[i] = i
+        end
+
+        -- Fisher-Yates
+        for i = #Questions._bag, 2, -1 do
+            local j = Random(1, i)
+            Questions._bag[i], Questions._bag[j] = Questions._bag[j], Questions._bag[i]
+        end
+
+        Questions._bagPos = 1
+    end
+
+    function WT.Questions:ResetSession()
+        SafeWipe(used)      -- on garde ton used pour debug/compat si besoin
+        BuildBag()
+    end
+
+    -- initialise le bag au chargement
+    BuildBag()
+
+    -- =========================
+    -- Marquage des questions déjà posées
+    -- =========================
+    local used = {}
+
+    local function UsedCount(t)
+        local c = 0
+        for _ in pairs(t) do
+            c = c + 1
+        end
+        return c
+    end
+
+ 
 
     -- RNG local (fallback si math.randomseed n'existe pas)
     local Random = math.random
@@ -2364,54 +2478,39 @@ local ok = xpcall(function()
         q.correct = correctIndex
     end
 
-    function WT.Questions:GetRandom()
+        function WT.Questions:GetRandom()
         if #Q == 0 then
             return nil
         end
 
-        if UsedCount(used) >= #Q then
-            used = {}
+        -- si sac pas prêt
+        if not Questions._bag or #Questions._bag ~= #Q or not Questions._bagPos then
+            BuildBag()
         end
 
-        local tries = 0
-        while tries < 300 do
-            local idx = Random(1, #Q)
-            local base = Q[idx]
-            if base and base.id and not used[base.id] then
-                used[base.id] = true
-
-                local q = CloneQuestion(base)
-                q.correct = tonumber(q.correct) or 1
-
-                ShuffleAnswers(q)
-                return q
-            end
-            tries = tries + 1
+        -- sac vide -> on reconstruit (tu ne répètes qu’après avoir tout vu)
+        if Questions._bagPos > #Questions._bag then
+            BuildBag()
         end
 
-        for i = 1, #Q do
-            local base = Q[i]
-            if base and base.id and not used[base.id] then
-                used[base.id] = true
+        local idx = Questions._bag[Questions._bagPos]
+        Questions._bagPos = Questions._bagPos + 1
 
-                local q = CloneQuestion(base)
-                q.correct = tonumber(q.correct) or 1
-
-                ShuffleAnswers(q)
-                return q
-            end
-        end
-
-        used = {}
-        local base = Q[1]
-        if base and base.id then
-            used[base.id] = true
+        local base = Q[idx]
+        if not base then
+            -- fallback ultra sûr
+            base = Q[1]
         end
 
         local q = CloneQuestion(base)
         q.correct = tonumber(q.correct) or 1
-
         ShuffleAnswers(q)
+
+        -- optionnel: marquer used pour stats/logs
+        if base and base.id then
+            used[base.id] = true
+        end
+
         return q
     end
 
@@ -2427,3 +2526,5 @@ end, WT_Q_ERR)
 if not ok then
     return
 end
+
+

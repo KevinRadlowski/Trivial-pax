@@ -75,7 +75,7 @@ function UI:UpdateScoreboard(scores, players, forceShow)
 
     local lines = {}
     for i, row in ipairs(list) do
-        lines[#lines + 1] = string.format("%d) %s  -  %d", i, row.name, row.score)
+        lines[#lines + 1] = string.format("%d) %s  -  %d", i, WT:ShortName(row.name), row.score)
     end
 
     self.sf.body:SetText(table.concat(lines, "\n"))

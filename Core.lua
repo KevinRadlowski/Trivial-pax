@@ -78,6 +78,11 @@ WT.NET_LEAD_SECONDS = 0
 WT.HB_INTERVAL = 3.5 -- heartbeat plus lent (évite le throttle)
 WT.LOBBY_BROADCAST_COOLDOWN = 0.7 -- anti-spam lobby si besoin
 WT._lastLobbyBroadcastAt = 0
+-- Failsafe: en mode illimité, on ne veut pas rester bloqué si un joueur /reload ou AFK
+WT.UNTIMED_FAILSAFE_SECONDS = 35 -- ajuste (30-45 recommandé)
+
+WT._afterRevealTimer = nil
+WT._revealLock = false
 
 local function Now()
     return GetTime()
@@ -95,10 +100,10 @@ function WT:NormalizePlayers(players)
     local out, seen = {}, {}
     players = players or {}
     for _, n in ipairs(players) do
-        local s = self:NormShort(n)
-        if s and s ~= "" and not seen[s] then
-            seen[s] = true
-            out[#out + 1] = s
+        local full = self:FullName(n)
+        if full and full ~= "" and not seen[full] then
+            seen[full] = true
+            out[#out + 1] = full
         end
     end
     table.sort(out)
@@ -180,6 +185,31 @@ function WT:OnInitialize()
     end
 
     print("|cffffd200WowTrivia|r chargé. /wt host | /wt join | /wt start | /wt lobby | /wt hide")
+end
+
+function WT:StopClientCountdownTicker()
+    if self._clientCountTicker then
+        self._clientCountTicker:Cancel()
+        self._clientCountTicker = nil
+    end
+end
+
+function WT:FullName(name)
+    -- name peut être déjà "Name-Realm". GetUnitName("player", true) renvoie souvent full.
+    if not name or name == "" then
+        return nil
+    end
+    -- Si le nom ne contient pas de realm, on laisse tel quel (solo / vieux cas)
+    return name
+end
+
+function WT:ShortName(full)
+    return Ambiguate(full or "", "short")
+end
+
+function WT:KeyName(name)
+    -- Clé interne : fullName
+    return self:FullName(name)
 end
 
 function WT:HandleSlash(msg)
@@ -380,9 +410,9 @@ function WT:GetGroupPlayers()
     local tmp = {}
 
     local function addRaw(name)
-        local s = self:NormShort(name)
-        if s and s ~= "" then
-            tmp[#tmp + 1] = s
+        local full = self:FullName(name)
+        if full and full ~= "" then
+            tmp[#tmp + 1] = full
         end
     end
 
@@ -390,6 +420,7 @@ function WT:GetGroupPlayers()
         for i = 1, GetNumGroupMembers() do
             local name = GetRaidRosterInfo(i)
             if name then
+                -- GetRaidRosterInfo renvoie souvent short, mais FullName() ne casse rien
                 addRaw(name)
             end
         end
@@ -416,15 +447,15 @@ function WT:BecomeHost()
         self.game.scores[p] = 0
     end
 
-    self.hostName = self:NormName(UnitName("player"))
     self.hostFull = GetUnitName("player", true) or UnitName("player")
+    self.hostName = self:ShortName(self.hostFull) -- display only
 
     self.ready = true
     self.readyMap = {}
     for _, p in ipairs(self.game.players) do
         self.readyMap[p] = false
     end
-    self.readyMap[self.hostName] = true
+    self.readyMap[self.hostFull] = true
 
     self.countdown = {
         active = false,
@@ -432,6 +463,16 @@ function WT:BecomeHost()
     }
 
     print("|cffffd200WowTrivia|r Host activé. Session:", self.sessionId)
+
+    -- Force l'UI lobby à s'ouvrir côté host (et reset les verrous UI)
+    WT._forceLobbyHidden = nil
+    WT.lobbyHidden = nil
+    if self.UI and self.UI.HideAll then
+        self.UI:HideAll(false) -- nettoie les autres écrans sans "force"
+    end
+    if self.UI and self.UI.ShowLobby then
+        self.UI:ShowLobby()
+    end
 
     self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, true, self.countdown)
 
@@ -675,7 +716,7 @@ function WT:HostStartGameNow()
     for _, p in ipairs(self.game.players or {}) do
         self.startAcks[p] = false
     end
-    self.startAcks[self.hostName] = true
+    self.startAcks[self.hostFull] = true
     self.startAckDeadline = GetTime() + 2.0 -- réduit (optionnel)
 
     self:BroadcastCritical("START", {
@@ -726,28 +767,94 @@ function WT:HostStopGame()
     if not self.isHost then
         return
     end
-    self.state = "IDLE"
 
+    -- 1) Stop tous les timers liés à RUNNING / COUNTDOWN / ACK
+    if self._afterRevealTimer then
+        self._afterRevealTimer:Cancel();
+        self._afterRevealTimer = nil
+    end
+    if self._endTimer then
+        self._endTimer:Cancel();
+        self._endTimer = nil
+    end
+    if self._untimedTimer then
+        self._untimedTimer:Cancel();
+        self._untimedTimer = nil
+    end
+    if self._countTicker then
+        self._countTicker:Cancel();
+        self._countTicker = nil
+    end
+    if self._startAckTicker then
+        self._startAckTicker:Cancel();
+        self._startAckTicker = nil
+    end
+
+    -- 2) Reset flags / locks
+    self._revealLock = false
+    self.awaitingStartAck = false
+
+    -- 3) Reset countdown (sinon lobby bloqué)
+    self.countdown = {
+        active = false,
+        left = 0
+    }
+
+    -- 4) Revenir en LOBBY (IMPORTANT : pas IDLE)
+    self.state = "LOBBY"
+
+    -- 5) Reset game runtime
+    self.game.round = 0
+    self.game.currentQuestion = nil
+    self.game.answers = {}
+    self.game.answered = {}
+
+    -- Option: reset scores (pour un stop “abandon”)
+    self.game.scores = self.game.scores or {}
+    for _, p in ipairs(self.game.players or {}) do
+        self.game.scores[p] = 0
+    end
+
+    -- 6) Reset ready
+    self.ready = true
+    self.readyMap = self.readyMap or {}
+    for _, p in ipairs(self.game.players or {}) do
+        self.readyMap[p] = false
+    end
+    if self.hostFull then
+        self.readyMap[self.hostFull] = true
+    end
+
+    -- 7) UI host : retour lobby jouable
+    WT._forceLobbyHidden = nil
+    if self.UI then
+        if self.UI.HideAll then
+            self.UI:HideAll(false) -- surtout PAS true
+        end
+        if self.UI.UpdateLobbyState then
+            self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, true, self.countdown)
+        end
+        if self.UI.ShowLobby then
+            self.UI:ShowLobby()
+        end
+    end
+
+    -- 8) Réseau :
+    -- On envoie END (pour fermer RUNNING chez les clients),
+    -- puis juste après on renvoie un LOBBY_STATE pour les ramener au lobby.
     self:Broadcast("END", {
         sessionId = self.sessionId,
         scores = self.game.scores,
         players = self.game.players
     }, "ALERT")
 
-    if self._lobbyTicker then
-        self._lobbyTicker:Cancel();
-        self._lobbyTicker = nil
-    end
-    if self._countTicker then
-        self._countTicker:Cancel();
-        self._countTicker = nil
-    end
-    if self._endTimer then
-        self._endTimer:Cancel();
-        self._endTimer = nil
-    end
+    C_Timer.After(0.15, function()
+        if WT and WT.isHost and WT.state == "LOBBY" then
+            WT:BroadcastLobbyState("ALERT")
+        end
+    end)
 
-    print("|cffffd200WowTrivia|r Partie arrêtée.")
+    print("|cffffd200WowTrivia|r Partie arrêtée -> retour au lobby.")
 end
 
 function WT:HostRematch()
@@ -775,8 +882,7 @@ function WT:HostRematch()
         self.readyMap[p] = false
     end
     self.ready = true
-    self.readyMap[self.hostName] = true
-
+    self.readyMap[self.hostFull] = true
     -- reset countdown
     self.countdown = {
         active = false,
@@ -851,11 +957,39 @@ function WT:HostNextQuestion()
         return
     end
 
+    -- Ne jamais avancer si on n'est pas en RUNNING
+    if self.state ~= "RUNNING" then
+        return
+    end
+
     self.game.round = self.game.round + 1
     if self.game.round > (self.settings.questionsCount or 10) then
         self.state = "END"
+
+        -- RESET countdown (sécurité)
+        self.countdown = {
+            active = false,
+            left = 0
+        }
+
         -- NEW: sauvegarde historique (host only)
         self:SaveMatchToHistory()
+
+        -- STOP tous les timers liés à l'enchaînement de questions
+        if self._afterRevealTimer then
+            self._afterRevealTimer:Cancel()
+            self._afterRevealTimer = nil
+        end
+        if self._endTimer then
+            self._endTimer:Cancel()
+            self._endTimer = nil
+        end
+        if self._untimedTimer then
+            self._untimedTimer:Cancel()
+            self._untimedTimer = nil
+        end
+
+        self._revealLock = false
 
         self:Broadcast("END", {
             sessionId = self.sessionId,
@@ -931,15 +1065,29 @@ function WT:HostNextQuestion()
     self:BroadcastCritical("Q", payload)
     self.UI:ShowQuestion(payload) -- PAS de Hydrate ici
 
-    -- Timer auto-reveal uniquement si TIMED
+    -- Timer auto-reveal: TIMED => dur+lead, UNTIMED => failsafe pour éviter blocage (/reload, AFK, etc.)
     if self._endTimer then
         self._endTimer:Cancel()
         self._endTimer = nil
     end
+    if self._untimedTimer then
+        self._untimedTimer:Cancel()
+        self._untimedTimer = nil
+    end
 
     if timed then
         self._endTimer = C_Timer.NewTimer(dur + lead, function()
-            WT:HostReveal()
+            if WT and WT.isHost and WT.state == "RUNNING" then
+                WT:HostReveal()
+            end
+        end)
+    else
+        local fs = tonumber(self.UNTIMED_FAILSAFE_SECONDS) or 35
+        self._untimedTimer = C_Timer.NewTimer(fs, function()
+            if WT and WT.isHost and WT.state == "RUNNING" then
+                -- en UNTIMED, si le host n’a pas révélé manuellement, on force Reveal pour continuer
+                WT:HostReveal()
+            end
         end)
     end
 
@@ -975,9 +1123,39 @@ function WT:StopHelloTicker()
 end
 
 function WT:HostReveal()
+
     if not self.isHost then
         return
     end
+
+    -- Empêche double REVEAL (timer + allAnswered, spam bouton, etc.)
+    if self._revealLock then
+        return
+    end
+    self._revealLock = true
+
+    -- Annule l'enchaînement post-reveal s'il existe déjà
+    if self._afterRevealTimer then
+        self._afterRevealTimer:Cancel()
+        self._afterRevealTimer = nil
+    end
+
+    -- Ne révèle pas si la partie n'est plus RUNNING
+    if self.state ~= "RUNNING" then
+        self._revealLock = false
+        return
+    end
+
+    -- stop timers de fin de question
+    if self._endTimer then
+        self._endTimer:Cancel()
+        self._endTimer = nil
+    end
+    if self._untimedTimer then
+        self._untimedTimer:Cancel()
+        self._untimedTimer = nil
+    end
+
     local q = self.game.currentQuestion
 
     local correctIndex = tonumber(q.correct)
@@ -1023,9 +1201,20 @@ function WT:HostReveal()
         deltas = deltas
     })
 
-    C_Timer.After(self.settings.revealDelay, function()
+    local delay = tonumber(self.settings.revealDelay or 3) or 3
+    self._afterRevealTimer = C_Timer.NewTimer(delay, function()
+        if not WT then
+            return
+        end
+        -- si on a quitté RUNNING entre-temps (END, rematch, stop), on ignore
+        if not WT.isHost or WT.state ~= "RUNNING" then
+            WT._revealLock = false
+            return
+        end
+        WT._revealLock = false
         WT:HostNextQuestion()
     end)
+
 end
 
 function WT:HostRegisterAnswer(player, qid, answerIndex, receivedAt)
@@ -1049,7 +1238,7 @@ function WT:HostRegisterAnswer(player, qid, answerIndex, receivedAt)
         return
     end
 
-    player = self:NormName(player)
+    player = self:KeyName(player) -- clé full
     self.game.players = self:NormalizePlayers(self.game.players)
     if not player or player == "" then
         return
@@ -1103,9 +1292,15 @@ function WT:HostRegisterAnswer(player, qid, answerIndex, receivedAt)
     if allAnswered then
         if self._endTimer then
             self._endTimer:Cancel()
+            self._endTimer = nil
+        end
+        if self._untimedTimer then
+            self._untimedTimer:Cancel()
+            self._untimedTimer = nil
         end
         self:HostReveal()
     end
+
 end
 
 function WT:StartHostHeartbeat()
@@ -1151,10 +1346,20 @@ end
 
 function WT:StartHostWatchdog()
     if self._watchTicker then
-        self._watchTicker:Cancel();
+        self._watchTicker:Cancel()
         self._watchTicker = nil
     end
+
     self._watchTicker = C_Timer.NewTicker(1.5, function()
+        -- si IDLE, on ne fait rien, mais on garde le ticker actif
+        if WT.state == "IDLE" then
+            return
+        end
+
+        -- pas de watchdog sur END
+        if WT.state == "END" then
+            return
+        end
 
         -- pas de watchdog hors groupe
         if not IsInGroup() and not IsInRaid() and
@@ -1168,20 +1373,17 @@ function WT:StartHostWatchdog()
         if not WT.sessionId then
             return
         end
-        if WT.state == "IDLE" then
-            return
-        end
 
         local since = (GetTime() - (WT.lastHostSeen or 0))
         if since < 6 then
             return
-        end -- timeout host
+        end
 
         WT:MaybeElectHost()
     end)
 end
 
-function WT:GetElectedHostShort()
+function WT:GetElectedHostFull()
     local players = self.game.players or {}
     if #players == 0 then
         return nil
@@ -1190,7 +1392,7 @@ function WT:GetElectedHostShort()
     for i = 1, #players do
         copy[i] = players[i]
     end
-    table.sort(copy) -- alphabétique
+    table.sort(copy) -- full names
     return copy[1]
 end
 
@@ -1202,13 +1404,18 @@ function WT:MaybeElectHost()
         return
     end
 
-    local elected = self:GetElectedHostShort()
+    -- AJOUT: pas de takeover sur écran de fin
+    if self.state == "END" then
+        return
+    end
+
+    local elected = self:GetElectedHostFull()
     if not elected or elected == "" then
         return
     end
 
-    local me = self:NormName(UnitName("player"))
-    if me ~= elected then
+    local meFull = GetUnitName("player", true) or UnitName("player")
+    if meFull ~= elected then
         -- pas moi : j’attends que l’élu prenne la main
         return
     end
@@ -1227,6 +1434,7 @@ function WT:MaybeElectHost()
     end
     self:BecomeHostTakeover(self.lastSnapshot)
 end
+
 function WT:ServerToLocal(serverTs)
     return GetTime() + (serverTs - GetServerTime())
 end
@@ -1236,8 +1444,8 @@ function WT:BecomeHostTakeover(snapshot)
     snapshot = snapshot or self.lastSnapshot
 
     self.isHost = true
-    self.hostName = self:NormName(UnitName("player"))
     self.hostFull = GetUnitName("player", true) or UnitName("player")
+    self.hostName = self:ShortName(self.hostFull) -- display only
     self.state = (snapshot and snapshot.state) or (self.state ~= "IDLE" and self.state or "LOBBY")
 
     -- Applique snapshot si dispo
@@ -1286,9 +1494,9 @@ function WT:BecomeHostTakeover(snapshot)
                         duration = timed and (snapshot.currentQ.duration or self.settings.duration) or nil,
                         startAtServer = startServer,
                         q = {
-                            id = q.id,
-                            question = q.question,
-                            answers = q.answers
+                            id = real.id,
+                            question = real.question,
+                            answers = real.answers
                         }
                     }
 

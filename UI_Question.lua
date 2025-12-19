@@ -102,10 +102,19 @@ function UI:InitQuestionFrame()
     self.qf.revealBtn:SetPoint("BOTTOMRIGHT", -18, 14)
     self.qf.revealBtn:SetText("Révéler")
     self.qf.revealBtn:SetScript("OnClick", function()
-        if WT.isHost and WT.state == "RUNNING" then
-            WT:HostReveal()
+        if not (WT.isHost and WT.state == "RUNNING") then
+            return
         end
+        -- évite de révéler avant le départ serveur
+        if UI and UI.current and UI.current.startAtServer and GetServerTime() < UI.current.startAtServer then
+            if UI.qf and UI.qf.feedback then
+                UI.qf.feedback:SetText("Attends le départ…")
+            end
+            return
+        end
+        WT:HostReveal()
     end)
+
     self.qf.revealBtn:Hide()
 
     -- Barre de temps
@@ -185,7 +194,7 @@ function UI:ShowQuestion(payload)
         answered = false,
         ended = false,
         myAnswer = nil,
-        playerName = WT:NormName(UnitName("player"))
+        playerName = GetUnitName("player", true) or UnitName("player")
     }
 
     -- reset UI
@@ -209,8 +218,9 @@ function UI:ShowQuestion(payload)
             b:GetFontString():SetTextColor(1, 1, 1, 1) -- reset color
         end
     end
-    -- Reveal bouton visible seulement host, et surtout utile si illimité
-    if WT.isHost then
+    -- Révéler: uniquement si HOST + mode illimité (UNTIMED)
+    local isUntimed = (WT.settings and WT.settings.timeLimitMode == "UNTIMED") or (payload.timed == false)
+    if WT.isHost and isUntimed then
         self.qf.revealBtn:Show()
         self.qf.revealBtn:Enable()
     else
@@ -316,7 +326,7 @@ function UI:Reveal(data)
 
     local correct = tonumber(data.correct)
     local deltas = data.deltas or {}
-    local myName = self.current.playerName or WT:NormName(UnitName("player"))
+    local myName = self.current.playerName or (GetUnitName("player", true) or UnitName("player"))
     local myDelta = tonumber(deltas[myName] or 0)
     local myAnswer = self.current.myAnswer
 

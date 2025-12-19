@@ -96,30 +96,30 @@ function WT:GetGroupLeaderFullName()
     return nil
 end
 
-function WT:EnsurePlayer(shortName)
-    shortName = self:NormName(shortName)
-    if not shortName or shortName == "" then
+function WT:EnsurePlayer(fullName)
+    fullName = self:KeyName(fullName)
+    if not fullName or fullName == "" then
         return
     end
 
     self.game.players = self.game.players or {}
     for _, p in ipairs(self.game.players) do
-        if p == shortName then
+        if p == fullName then
             return
         end
     end
 
-    table.insert(self.game.players, shortName)
+    table.insert(self.game.players, fullName)
     table.sort(self.game.players)
 
     self.game.scores = self.game.scores or {}
-    if self.game.scores[shortName] == nil then
-        self.game.scores[shortName] = 0
+    if self.game.scores[fullName] == nil then
+        self.game.scores[fullName] = 0
     end
 
     self.readyMap = self.readyMap or {}
-    if self.readyMap[shortName] == nil then
-        self.readyMap[shortName] = false
+    if self.readyMap[fullName] == nil then
+        self.readyMap[fullName] = false
     end
 end
 
@@ -155,10 +155,10 @@ function WT:Broadcast(op, data, priority)
 end
 
 function WT:SendHello()
-    local nameShort = self:NormName(GetUnitName("player", true) or UnitName("player"))
+    local meFull = GetUnitName("player", true) or UnitName("player")
     local payload = {
         v = 1,
-        name = nameShort
+        name = meFull
     }
 
     -- 1) canal de groupe principal
@@ -172,8 +172,6 @@ function WT:SendHello()
     if leader and leader ~= "" then
         self:SendComm("HELLO", payload, "WHISPER", leader, "ALERT")
     end
-
-    local leader = self:GetGroupLeaderFullName()
 end
 
 function WT:OnCommReceived(prefix, message, distribution, sender)
@@ -193,12 +191,12 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
     end
 
     local senderFull = sender
-    local senderShort = self:NormName(senderFull)
+    local senderShort = self:ShortName(senderFull) -- debug only if you want
 
-    local meShort = self:NormName(GetUnitName("player", true) or UnitName("player"))
+    local meFull = GetUnitName("player", true) or UnitName("player")
 
     -- Ignore l'echo de nos propres broadcasts (sinon le host écrase ses données)
-    if senderShort == meShort then
+    if senderFull == meFull then
         if op == "Q" or op == "START" or op == "REVEAL" or op == "END" or op == "COUNTDOWN" or op == "LOBBY_STATE" then
             return
         end
@@ -217,11 +215,11 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
         end
 
         -- On accepte HELLO en LOBBY ET en RUNNING (late join)
-        self:EnsurePlayer(senderShort)
+        self:EnsurePlayer(senderFull)
 
         self.readyMap = self.readyMap or {}
-        if self.readyMap[senderShort] == nil then
-            self.readyMap[senderShort] = false
+        if self.readyMap[senderFull] == nil then
+            self.readyMap[senderFull] = false
         end
 
         -- En lobby : on renvoie l'état lobby (comme avant)
@@ -257,7 +255,7 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
             return
         end
 
-        local p = senderShort
+        local p = senderFull
         if p and p ~= "" then
             self:EnsurePlayer(p)
             self.startAcks = self.startAcks or {}
@@ -423,6 +421,15 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
             return
         end
 
+        local incomingSid = data.sessionId
+        local prevSid = self.sessionId
+
+        -- Si on reçoit une nouvelle session, on ré-autorise l'UI lobby (sinon elle peut rester "forcée cachée")
+        if incomingSid and incomingSid ~= prevSid then
+            WT._forceLobbyHidden = nil
+            WT.lobbyHidden = nil
+        end
+
         self.sessionId = data.sessionId
         self:StopHelloTicker()
         self.settings = data.settings or self.settings
@@ -454,12 +461,15 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
         -- Reset ready local côté client (sinon label/bouton incohérents)
         if not self.isHost then
             WT.ready = false
-            local me = WT:NormName(GetUnitName("player", true) or UnitName("player"))
+            local meFull2 = GetUnitName("player", true) or UnitName("player")
             WT.readyMap = WT.readyMap or {}
-            -- Le host enverra déjà readyMap[me]=false, mais on sécurise l'UI locale
-            WT.readyMap[me] = WT.readyMap[me] or false
+            WT.readyMap[meFull2] = WT.readyMap[meFull2] or false
         end
         -- === /FIX ===
+
+        if self.UI and self.UI.ShowLobby then
+            self.UI:ShowLobby()
+        end
 
         self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, self.isHost, self.countdown)
         D("LOBBY_STATE applied: sessionId=" .. tostring(self.sessionId) .. " host=" .. tostring(self.hostName))
@@ -610,10 +620,9 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
             return
         end
 
-        self:EnsurePlayer(senderShort)
-
+        self:EnsurePlayer(senderFull)
         self.readyMap = self.readyMap or {}
-        self.readyMap[senderShort] = (data.ready and true or false)
+        self.readyMap[senderFull] = (data.ready and true or false)
 
         self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, true, self.countdown)
 
@@ -633,23 +642,68 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
 
         local seconds = tonumber(data.seconds) or 3
         local startAtServer = tonumber(data.startAtServer) or GetServerTime()
-        local elapsed = GetServerTime() - startAtServer
-        local left = math.max(0, math.ceil(seconds - elapsed))
 
         self.countdown = self.countdown or {
             active = false,
             left = 0
         }
         self.countdown.active = true
-        self.countdown.left = left
+        self.countdown.seconds = seconds
+        self.countdown.startAtServer = startAtServer
 
-        self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, self.isHost, self.countdown)
+        -- Calcul initial
+        local elapsed = GetServerTime() - startAtServer
+        self.countdown.left = math.max(0, math.ceil(seconds - elapsed))
+
+        -- UI update immédiat
+        if self.UI and self.UI.UpdateLobbyState then
+            self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, self.isHost, self.countdown)
+        end
+
+        -- IMPORTANT: ticker local côté client (pas host)
+        if not self.isHost then
+            self:StopClientCountdownTicker()
+
+            self._clientCountTicker = C_Timer.NewTicker(0.2, function()
+                if not WT or WT.isHost then
+                    return
+                end
+                if not WT.countdown or not WT.countdown.active then
+                    WT:StopClientCountdownTicker()
+                    return
+                end
+
+                local secs = tonumber(WT.countdown.seconds) or 3
+                local startS = tonumber(WT.countdown.startAtServer) or GetServerTime()
+                local el = GetServerTime() - startS
+                local left = math.max(0, math.ceil(secs - el))
+
+                WT.countdown.left = left
+
+                if WT.UI and WT.UI.UpdateLobbyState then
+                    WT.UI:UpdateLobbyState(WT.game.players, WT.readyMap, WT.sessionId, WT.isHost, WT.countdown)
+                end
+
+                if left <= 0 then
+                    WT.countdown.active = false
+                    WT.countdown.left = 0
+                    WT:StopClientCountdownTicker()
+                end
+            end)
+        end
+
         return
     end
 
     -- START (host -> clients)
     if op == "START" then
         self.syncGraceUntil = GetTime() + 1
+
+        self:StopClientCountdownTicker()
+        self.countdown = {
+            active = false,
+            left = 0
+        }
 
         if not self.sessionId and data.sessionId then
             self.sessionId = data.sessionId
@@ -698,8 +752,14 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
 
     -- Q (host -> clients)
     if op == "Q" then
+
         if not self.sessionId and data.sessionId then
             self.sessionId = data.sessionId
+        end
+
+        -- Si on est déjà en END, on ignore les Q tardifs
+        if not self.isHost and self.state == "END" then
+            return
         end
 
         if not data.sessionId or data.sessionId ~= self.sessionId then
@@ -754,6 +814,17 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
         end
 
         self.state = "END"
+        -- RESET countdown (sinon retour lobby bloqué sur "Départ dans 0...")
+        self.countdown = {
+            active = false,
+            left = 0
+        }
+
+        -- AJOUT: empêcher un takeover basé sur un ancien snapshot RUNNING
+        self.lastSnapshot = nil
+        self.lastHB = nil
+        self.lastHostSeen = GetTime()
+
         self.game.scores = data.scores or self.game.scores
         self.game.players = self:NormalizePlayers(data.players or self.game.players or {})
 
