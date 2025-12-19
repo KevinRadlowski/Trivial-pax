@@ -3,6 +3,19 @@ WowTrivia = LibStub("AceAddon-3.0"):NewAddon(ADDON, "AceEvent-3.0", "AceComm-3.0
 
 local WT = WowTrivia
 
+-- Debug helper (no-op par défaut)
+local function D(...)
+    if not WT or not WT.debugNet then
+        return
+    end
+    local msg = ""
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        msg = msg .. (i > 1 and " " or "") .. tostring(v)
+    end
+    print("|cff00c8ff[WT-DBG]|r " .. msg)
+end
+
 WT.state = "IDLE"
 WT.sessionId = nil
 WT.isHost = false
@@ -131,27 +144,37 @@ function WT:OnInitialize()
 
     WowTriviaDB = WowTriviaDB or {
         stats = {},
-        settings = {}
+        settings = {},
+        minimap = {
+            hide = false
+        },
+        runtime = {}
+    }
+
+    -- Sécu : si la table existe mais minimap manque
+    WowTriviaDB.minimap = WowTriviaDB.minimap or {
+        hide = false
     }
 
     self:InitNetwork()
     self:InitUI()
 
+    -- IMPORTANT: minimap icon
+    self:InitMinimapIcon()
+
     self:StartHostWatchdog()
 
+    -- Reprise host snapshot (si besoin)
     C_Timer.After(0.5, function()
         local rt = WowTriviaDB and WowTriviaDB.runtime
         if not rt or not rt.snapshot or not rt.savedAtServer then
             return
         end
-
-        -- anti-reprise “vieille”
         if (GetServerTime() - rt.savedAtServer) > 120 then
             rt.snapshot = nil
             return
         end
 
-        -- Si je suis le host sauvegardé, je reprends
         local meFull = GetUnitName("player", true) or UnitName("player")
         if rt.lastHost and rt.lastHost == meFull then
             WT:BecomeHostTakeover(rt.snapshot)
@@ -161,12 +184,10 @@ function WT:OnInitialize()
         end
     end)
 
-    -- Si tu veux que l’ancien host tente automatiquement de récupérer :
+    -- Reclaim auto (optionnel)
     C_Timer.After(2.0, function()
         local rt = WowTriviaDB and WowTriviaDB.runtime
         local meFull = GetUnitName("player", true) or UnitName("player")
-
-        -- reclaim seulement si on sait qu'on était le host sauvegardé
         if WT and not WT.isHost and WT.sessionId and rt and rt.lastHost == meFull then
             WT:RequestHostReclaim()
         end
@@ -184,7 +205,7 @@ function WT:OnInitialize()
         WT:HandleSlash(msg)
     end
 
-    print("|cffffd200WowTrivia|r chargé. /wt host | /wt join | /wt start | /wt lobby | /wt hide")
+    print("|cffffd200WowTrivia|r chargé. /wt host | /wt join | /wt start | /wt lobby | /wt hide | /wt minimap")
 end
 
 function WT:StopClientCountdownTicker()
@@ -261,28 +282,63 @@ function WT:HandleSlash(msg)
             return
         end
 
-        print("|cffffd200WowTrivia|r Dernières parties :")
+        local function SortScores(scores, players)
+            local list = {}
+            players = players or {}
+            scores = scores or {}
+            for _, p in ipairs(players) do
+                list[#list + 1] = {
+                    name = p,
+                    score = tonumber(scores[p] or 0) or 0
+                }
+            end
+            table.sort(list, function(a, b)
+                if a.score == b.score then
+                    return a.name < b.name
+                end
+                return a.score > b.score
+            end)
+            return list
+        end
+
+        print("|cffffd200WowTrivia|r Dernières parties (max 10) :")
         for i = 1, math.min(#h, 10) do
             local e = h[i]
             local when = e.endedAtServer and date("%d/%m %H:%M", e.endedAtServer) or "?"
             local sid = e.sessionId or "-"
             local pcount = e.players and #e.players or 0
 
-            -- top1
-            local bestName, bestScore = nil, -math.huge
-            if e.scores and e.players then
-                for _, p in ipairs(e.players) do
-                    local sc = tonumber(e.scores[p] or 0)
-                    if sc > bestScore then
-                        bestScore = sc
-                        bestName = p
-                    end
+            local list = SortScores(e.scores, e.players)
+            local function fmt(k)
+                local row = list[k]
+                if not row then
+                    return "-"
                 end
+                return string.format("%s (%d)", WT:ShortName(row.name), row.score)
             end
 
-            print(string.format("  %d) %s  | Session %s | %d joueurs | #1 %s (%d)", i, when, sid, pcount,
-                tostring(bestName or "-"), tonumber(bestScore or 0)))
+            print(string.format("  %d) %s | Session %s | %d joueurs | Top3: %s / %s / %s", i, when, sid, pcount, fmt(1),
+                fmt(2), fmt(3)))
         end
+
+    elseif msg == "minimap" then
+        WowTriviaDB.minimap = WowTriviaDB.minimap or {
+            hide = false
+        }
+        WowTriviaDB.minimap.hide = not WowTriviaDB.minimap.hide
+        local icon = LibStub("LibDBIcon-1.0", true)
+        if icon then
+            if WowTriviaDB.minimap.hide then
+                icon:Hide("WowTrivia")
+            else
+                icon:Show("WowTrivia")
+            end
+        end
+        print("|cffffd200WowTrivia|r minimap icon: " .. (WowTriviaDB.minimap.hide and "OFF" or "ON"))
+
+    elseif msg == "debug" then
+        WT.debugNet = not WT.debugNet
+        print("|cffffd200WowTrivia|r debugNet = " .. tostring(WT.debugNet))
 
     else
         print("|cffffd200WowTrivia|r commandes:")
@@ -295,7 +351,7 @@ function WT:HandleSlash(msg)
         print("/wt hide  - cacher TOUT (lobby + question + scores)")
         print("/wt sync  - resync depuis le host (si /reload)")
         print("/wt history - afficher l'historique (10 dernières)")
-
+        print("/wt debug - toggle debug réseau")
     end
 end
 
@@ -945,8 +1001,8 @@ function WT:SaveMatchToHistory()
 
     table.insert(WowTriviaDB.history, 1, entry)
 
-    -- garde les 20 dernières
-    local MAX = 20
+    -- garde les 10 dernières
+    local MAX = 10
     while #WowTriviaDB.history > MAX do
         table.remove(WowTriviaDB.history)
     end
@@ -1028,9 +1084,8 @@ function WT:HostNextQuestion()
     local q = self.Questions:GetRandom()
 
     self.game.currentQuestion = q
-    if WT.debugNet then
-        print("|cff00c8ff[WT-NET]|r Q PICKED id=" .. tostring(q.id) .. " correct=" .. tostring(q.correct))
-    end
+
+    D("Q PICKED id=" .. tostring(q.id) .. " correct=" .. tostring(q.correct))
 
     local lead = tonumber(self.NET_LEAD_SECONDS) or 2.0
     local timed = (self.settings.timeLimitMode ~= "UNTIMED")
@@ -1159,10 +1214,8 @@ function WT:HostReveal()
     local q = self.game.currentQuestion
 
     local correctIndex = tonumber(q.correct)
-    if WT.debugNet then
-        print("|cff00c8ff[WT-NET]|r REVEAL qid=" .. tostring(q.id) .. " correct=" .. tostring(correctIndex))
-    end
 
+    D("REVEAL qid=" .. tostring(q.id) .. " correct=" .. tostring(correctIndex))
     if not q then
         return
     end
@@ -1277,10 +1330,7 @@ function WT:HostRegisterAnswer(player, qid, answerIndex, receivedAt)
         receivedAt = now
     }
 
-    if WT.debugNet then
-        print("|cff00c8ff[WT-NET]|r ANSWER stored player=" .. tostring(player) .. " qid=" .. tostring(qid) .. " ans=" ..
-                  tostring(answerIndex))
-    end
+    D("ANSWER stored player=" .. tostring(player) .. " qid=" .. tostring(qid) .. " ans=" .. tostring(answerIndex))
 
     local allAnswered = true
     for _, p in ipairs(self.game.players) do
@@ -1552,5 +1602,103 @@ function WT:BroadcastCritical(op, data)
 
     -- fallback si solo : whisper sur le host target si tu en as un (sinon Broadcast normal)
     self:Broadcast(op, data, "ALERT")
+end
+
+function WT:ToggleMainUI()
+    -- comportement simple : si lobby visible -> hide all, sinon show lobby
+    if self.UI and self.UI.lf and self.UI.lf:IsShown() then
+        self.UI:HideAll(true)
+    else
+        WT._forceLobbyHidden = nil
+        if self.UI and self.UI.ShowLobby then
+            self.UI:ShowLobby()
+        end
+    end
+end
+
+function WT:InitMinimapIcon()
+    local ldb = LibStub("LibDataBroker-1.1", true)
+    local icon = LibStub("LibDBIcon-1.0", true)
+    if not ldb or not icon then
+        -- pas fatal : juste pas d’icône
+        return
+    end
+
+    self._ldb = ldb:NewDataObject("WowTrivia", {
+        type = "data source",
+        text = "WowTrivia",
+        icon = "Interface\\Icons\\INV_Misc_Book_09", -- change si tu veux
+        OnClick = function(_, button)
+            if button == "LeftButton" then
+                WT:ToggleMainUI()
+            elseif button == "RightButton" then
+                -- menu minimal (optionnel)
+                if WT.ShowMinimapMenu then
+                    WT:ShowMinimapMenu()
+                else
+                    -- fallback: hide/show minimap icon
+                    WowTriviaDB.minimap.hide = not WowTriviaDB.minimap.hide
+                    if WowTriviaDB.minimap.hide then
+                        icon:Hide("WowTrivia")
+                    else
+                        icon:Show("WowTrivia")
+                    end
+                end
+            end
+        end,
+        OnTooltipShow = function(tooltip)
+            tooltip:AddLine("WowTrivia")
+            tooltip:AddLine("Clic gauche : ouvrir/fermer", 1, 1, 1)
+            tooltip:AddLine("Clic droit : options", 1, 1, 1)
+        end
+    })
+
+    icon:Register("WowTrivia", self._ldb, WowTriviaDB.minimap)
+end
+
+function WT:ShowMinimapMenu()
+    if not self._mmMenu then
+        local menu = CreateFrame("Frame", "WowTriviaMinimapMenu", UIParent, "UIDropDownMenuTemplate")
+        self._mmMenu = menu
+    end
+
+    local menu = self._mmMenu
+
+    local function add(text, func, isTitle)
+        local info = UIDropDownMenu_CreateInfo()
+        info.text = text
+        info.notCheckable = true
+        if isTitle then
+            info.isTitle = true
+            info.notCheckable = true
+        else
+            info.func = func
+        end
+        UIDropDownMenu_AddButton(info)
+    end
+
+    UIDropDownMenu_Initialize(menu, function(self, level)
+        add("WowTrivia", nil, true)
+        add("Ouvrir/Fermer", function()
+            WT:ToggleMainUI()
+        end)
+        add("Host", function()
+            WT:HandleSlash("host")
+        end)
+        add("Join", function()
+            WT:HandleSlash("join")
+        end)
+        add("Hide UI", function()
+            WT:HandleSlash("hide")
+        end)
+        add("Minimap icon", function()
+            WT:HandleSlash("minimap")
+        end)
+        add("Close", function()
+            CloseDropDownMenus()
+        end)
+    end, "MENU")
+
+    ToggleDropDownMenu(1, nil, menu, "cursor", 0, 0)
 end
 

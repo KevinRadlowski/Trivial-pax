@@ -848,9 +848,15 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
             end
             if self.UI.ShowEnd then
                 self.UI:ShowEnd(self.game.scores, self.game.players, self.sessionId, self.isHost)
+
             else
+
                 self.UI:ShowScoreboard(self.game.scores, self.game.players)
             end
+            if self.UI and self.UI.RefreshTabsVisibility then
+                self.UI:RefreshTabsVisibility()
+            end
+
         end
 
         return
