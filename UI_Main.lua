@@ -740,6 +740,11 @@ function UI:Reveal(data)
     local deltas = data.deltas or {}
     local myName = UI.current.playerName or (GetUnitName("player", true) or UnitName("player"))
     local myDelta = tonumber(deltas[myName] or 0)
+    local sb = data.streakBonus or {}
+    local sc = data.streakCount or {}
+    local myStreakBonus = tonumber(sb[myName] or 0) or 0
+    local myStreakCount = tonumber(sc[myName] or 0) or 0
+
     local myAnswer = UI.current.myAnswer
 
     for i = 1, 4 do
@@ -747,6 +752,13 @@ function UI:Reveal(data)
         if b.GetFontString and b:GetFontString() then
             b:GetFontString():SetTextColor(1, 1, 1, 1)
         end
+    end
+
+    local streakPart = ""
+    if myStreakBonus > 0 then
+        streakPart = (" (Streak x%d : %+d)"):format(myStreakCount, myStreakBonus)
+    elseif myStreakCount > 0 and (myAnswer == correct) then
+        streakPart = (" (Streak x%d)"):format(myStreakCount)
     end
 
     if correct and p.answerBtns[correct] and p.answerBtns[correct].GetFontString then
@@ -768,6 +780,13 @@ function UI:Reveal(data)
         msg = ("Bonne réponse ! %+d points."):format(myDelta)
     else
         msg = ("Mauvaise réponse. %+d points."):format(myDelta)
+    end
+
+    -- streakPart optionnel : tu peux l’injecter ici si tu veux
+    if myStreakBonus > 0 then
+        msg = msg .. (" (Streak x%d : %+d)"):format(myStreakCount, myStreakBonus)
+    elseif myStreakCount > 0 and (myAnswer == correct) then
+        msg = msg .. (" (Streak x%d)"):format(myStreakCount)
     end
 
     if data.explanation and data.explanation ~= "" then

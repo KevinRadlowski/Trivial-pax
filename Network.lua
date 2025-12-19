@@ -813,7 +813,9 @@ function WT:OnCommReceived(prefix, message, distribution, sender)
             explanation = data.explanation,
             scores = data.scores,
             players = data.players,
-            deltas = data.deltas
+            deltas = data.deltas,
+            streakBonus = data.streakBonus,
+            streakCount = data.streakCount
         })
         return
     end

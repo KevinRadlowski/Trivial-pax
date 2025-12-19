@@ -532,6 +532,14 @@ function WT:BecomeHost()
 
     self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, true, self.countdown)
 
+    -- Streaks runtime (par joueur)
+    self.game.streaks = {}
+    for _, p in ipairs(self.game.players or {}) do
+        self.game.streaks[p] = {
+            count = 0
+        }
+    end
+
     self:BroadcastLobbyState("ALERT")
 
     if self._lobbyTicker then
@@ -569,9 +577,9 @@ function WT:BuildSyncState()
             active = false,
             left = 0
         },
-        scores = self.game.scores or {}
+        scores = self.game.scores or {},
+        streaks = self.game.streaks or {}
     }
-
     -- Si RUNNING, on envoie la question courante en "public" (sans correct / explication)
     if self.state == "RUNNING" and self.game.currentQuestion then
         local q = self.game.currentQuestion
@@ -764,6 +772,13 @@ function WT:HostStartGameNow()
 
     self.state = "RUNNING"
     self.game.round = 0
+    -- Reset streaks au lancement d'une partie
+    self.game.streaks = {}
+    for _, p in ipairs(self.game.players or {}) do
+        self.game.streaks[p] = {
+            count = 0
+        }
+    end
 
     -- On ne bloque PLUS le lancement de Q1 sur les ACK
     -- On garde les ACK uniquement pour debug/diagnostic éventuel
@@ -895,6 +910,14 @@ function WT:HostStopGame()
         end
     end
 
+    -- Reset streaks au stop
+    self.game.streaks = {}
+    for _, p in ipairs(self.game.players or {}) do
+        self.game.streaks[p] = {
+            count = 0
+        }
+    end
+
     -- 8) Réseau :
     -- On envoie END (pour fermer RUNNING chez les clients),
     -- puis juste après on renvoie un LOBBY_STATE pour les ramener au lobby.
@@ -972,6 +995,14 @@ function WT:HostRematch()
 
         self.UI:UpdateLobbyState(self.game.players, self.readyMap, self.sessionId, true, self.countdown)
         self.UI:ShowLobby()
+    end
+
+    -- Reset streaks au rematch
+    self.game.streaks = {}
+    for _, p in ipairs(self.game.players or {}) do
+        self.game.streaks[p] = {
+            count = 0
+        }
     end
 
     -- broadcast lobby state
@@ -1170,6 +1201,50 @@ function WT:ComputeDeltaScore(isCorrect, receivedAt)
     return base + math.floor(bonus * ratio)
 end
 
+function WT:_EnsureStreakEntry(player)
+    self.game.streaks = self.game.streaks or {}
+    if not self.game.streaks[player] then
+        self.game.streaks[player] = {
+            count = 0
+        }
+    end
+    return self.game.streaks[player]
+end
+
+function WT:_ApplyStreak(player, isCorrect)
+    local s = self.settings and self.settings.streak
+    if not s or not s.enabled then
+        -- si streak OFF, on garde quand même la table cohérente
+        local st = self:_EnsureStreakEntry(player)
+        if not isCorrect then
+            st.count = 0
+        end
+        return 0, st.count
+    end
+
+    local every = tonumber(s.every or 3) or 3
+    local bonus = tonumber(s.bonus or 150) or 150
+    if every <= 0 then
+        every = 3
+    end
+
+    local st = self:_EnsureStreakEntry(player)
+
+    if not isCorrect then
+        st.count = 0
+        return 0, 0
+    end
+
+    st.count = (tonumber(st.count) or 0) + 1
+
+    local b = 0
+    if (st.count % every) == 0 then
+        b = bonus
+    end
+
+    return b, st.count
+end
+
 function WT:StopHelloTicker()
     if self._helloTicker then
         self._helloTicker:Cancel()
@@ -1221,14 +1296,27 @@ function WT:HostReveal()
     end
 
     local deltas = {}
+    local streakBonus = {}
+    local streakCount = {}
+
     for _, p in ipairs(self.game.players) do
         local ans = self.game.answers[p]
+        local isCorrect = false
+        local baseDelta = 0
+
         if ans and ans.answerIndex then
-            local isCorrect = (tonumber(ans.answerIndex) == correctIndex)
-            deltas[p] = self:ComputeDeltaScore(isCorrect, ans.receivedAt)
+            isCorrect = (tonumber(ans.answerIndex) == correctIndex)
+            baseDelta = self:ComputeDeltaScore(isCorrect, ans.receivedAt)
         else
-            deltas[p] = (self.settings.scoring and self.settings.scoring.noAnswer) or 0
+            baseDelta = (self.settings.scoring and self.settings.scoring.noAnswer) or 0
+            isCorrect = false
         end
+
+        local b, cnt = self:_ApplyStreak(p, isCorrect)
+        streakBonus[p] = b or 0
+        streakCount[p] = cnt or 0
+
+        deltas[p] = (baseDelta or 0) + (b or 0)
     end
 
     for p, d in pairs(deltas) do
@@ -1243,7 +1331,9 @@ function WT:HostReveal()
         explanation = q.explanation,
         scores = self.game.scores,
         players = self.game.players,
-        deltas = deltas
+        deltas = deltas,
+        streakBonus = streakBonus,
+        streakCount = streakCount
     }, "ALERT")
 
     self.UI:Reveal({
@@ -1251,7 +1341,9 @@ function WT:HostReveal()
         explanation = q.explanation,
         scores = self.game.scores,
         players = self.game.players,
-        deltas = deltas
+        deltas = deltas,
+        streakBonus = streakBonus,
+        streakCount = streakCount
     })
 
     local delay = tonumber(self.settings.revealDelay or 3) or 3
@@ -1492,7 +1584,7 @@ end
 function WT:BecomeHostTakeover(snapshot)
     -- Reprend la session EXISTANTE (ne change pas sessionId)
     snapshot = snapshot or self.lastSnapshot
-
+    self.game.streaks = snapshot.streaks or self.game.streaks or {}
     self.isHost = true
     self.hostFull = GetUnitName("player", true) or UnitName("player")
     self.hostName = self:ShortName(self.hostFull) -- display only
