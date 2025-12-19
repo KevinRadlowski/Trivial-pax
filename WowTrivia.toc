@@ -1,0 +1,16 @@
+## Interface: 100000
+## Title: WowTrivia
+## Notes: Trivia QCM WoW en groupe (Party/Raid)
+## Author: You
+## Version: 0.1.0
+## SavedVariables: WowTriviaDB
+## Dependencies: Ace3
+
+Core.lua
+Network.lua
+Questions.lua
+UI_Common.lua
+UI_Lobby.lua
+UI_End.lua
+UI_Question.lua
+UI_Score.lua
